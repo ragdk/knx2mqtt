@@ -35,9 +35,14 @@ services:
       - KNXMONITOR_MQTT_MAIN_TOPIC=knx
       - KNX_KEYS_PW=${KNX_KEYS_PW}
       - KNXMONITOR_KNXPROJ_PATH=/app/knx.knxproj
+      - KNXMONITOR_HISTORY_PATH=/app/data/knxmonitor.sqlite3
     volumes:
       - ${KNX_FILE_BASE_PATH}.knxproj:/app/knx.knxproj:ro
+      - knxmonitor-history:/app/data
     entrypoint: ["uv", "run", "knxmonitor"]
     command: ["--host", "0.0.0.0", "--port", "8000"]
     ports:
       - "8000:8000"
+
+volumes:
+  knxmonitor-history:

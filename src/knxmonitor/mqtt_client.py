@@ -94,6 +94,6 @@ class MonitorMQTTClient:
         payload = json.dumps({"action": "read", "destinations": group_addresses})
         result = self.client.publish(self.cmd_topic, payload)
         if result.rc != mqtt.MQTT_ERR_SUCCESS:
-            logger.error("Failed to publish read request to %s: %s", self.cmd_topic, result)
+            raise ConnectionError("MQTT read request could not be published; check broker connectivity.")
         else:
             logger.info("Published KNX read request for %s", group_addresses)

@@ -38,6 +38,7 @@ class ProjectIndex:
     def __init__(self, project_path: str | Path, password: str | None = None):
         self.project_path = Path(project_path)
         self.password = password
+        self.project: dict = {}
         self.devices: list[IndexedItem] = []
         self.group_addresses: list[IndexedItem] = []
         self.group_address_meta: dict[str, dict[str, str | int | None]] = {}
@@ -47,6 +48,7 @@ class ProjectIndex:
             raise FileNotFoundError(f"KNX project file not found: {self.project_path}")
         logger.info("Loading KNX project for NL matching: %s", self.project_path)
         project = XKNXProj(path=str(self.project_path), password=self.password).parse()
+        self.project = project
         self.devices = [
             self._index_item(device_id, data.get("name", ""), data.get("description", ""))
             for device_id, data in project.get("devices", {}).items()

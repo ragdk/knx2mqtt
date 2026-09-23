@@ -4,7 +4,7 @@ import os
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import click
 import uvicorn
@@ -13,6 +13,8 @@ from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from .heating import heating_evidence
+from .diagnostics import History, room_catalog, room_tree, connections
 from .mqtt_client import MonitorMQTTClient
 from .project_index import ProjectIndex, NLResult
 
@@ -27,6 +29,7 @@ class Settings:
     mqtt_main_topic: str = "knx"
     buffer_size: int = 200
     queue_size: int = 500
+    history_path: str = "data/knxmonitor.sqlite3"
     host: str = "0.0.0.0"
     port: int = 8000
     knxproj_path: str | None = None
@@ -78,10 +81,12 @@ class RuntimeState:
     dispatch_task: asyncio.Task | None = None
     mqtt_client: MonitorMQTTClient | None = None
     project_index: ProjectIndex | None = None
+    history: History | None = None
 
 
 def settings_from_env() -> Settings:
     return Settings(
+        history_path=os.getenv("KNXMONITOR_HISTORY_PATH", "data/knxmonitor.sqlite3"),
         mqtt_broker=os.getenv("KNXMONITOR_MQTT_BROKER", "localhost"),
         mqtt_port=int(os.getenv("KNXMONITOR_MQTT_PORT", "1883")),
         mqtt_client_id=os.getenv("KNXMONITOR_MQTT_CLIENT_ID", "knxmonitor"),
@@ -118,12 +123,15 @@ def create_app(settings: Settings) -> FastAPI:
             except ValidationError as exc:
                 logger.warning("Dropping message that did not validate against schema: %s", exc)
                 continue
+            if runtime.history:
+                runtime.history.record(payload)
             runtime.buffer.append(payload)
             await runtime.manager.broadcast_json(payload)
 
     @app.on_event("startup")
     async def startup_event():
         logger.info("Starting knxmonitor with MQTT broker %s:%s", settings.mqtt_broker, settings.mqtt_port)
+        runtime.history = History(settings.history_path)
         runtime.dispatch_task = asyncio.create_task(dispatch_loop())
         loop = asyncio.get_running_loop()
         runtime.mqtt_client = MonitorMQTTClient(
@@ -153,6 +161,8 @@ def create_app(settings: Settings) -> FastAPI:
                 pass
         if runtime.mqtt_client:
             runtime.mqtt_client.stop()
+        if runtime.history:
+            runtime.history.close()
 
     @app.get("/", response_class=HTMLResponse)
     async def index():
@@ -178,6 +188,63 @@ def create_app(settings: Settings) -> FastAPI:
             "destinations": result.destinations,
             "explanation": result.explanation,
         }
+
+    class DiagnosticSelection(BaseModel):
+        rooms: list[str] = Field(default_factory=list, max_length=10000)
+        include_descendants: bool = True
+        topic: Literal["heating", "lighting", "climate"] = "heating"
+        event_destinations: list[str] | None = Field(default=None, max_length=5000)
+        destinations: list[str] = Field(default_factory=list, max_length=500)
+
+    def selected_scope(body: DiagnosticSelection):
+        if not runtime.project_index:
+            raise HTTPException(status_code=503, detail="KNX project not loaded.")
+        project = runtime.project_index.project
+        catalog = {room["id"]: room for room in room_catalog(project)}
+        if any(room not in catalog for room in body.rooms):
+            raise HTTPException(status_code=400, detail="Unknown room.")
+        addresses = set(body.destinations)
+        devices = set()
+        for room in body.rooms:
+            devices.update(catalog[room]["devices" if body.include_descendants else "direct_devices"])
+            addresses.update(catalog[room]["destinations" if body.include_descendants else "direct_destinations"])
+        if any(address not in project.get("group_addresses", {}) for address in addresses):
+            raise HTTPException(status_code=400, detail="Unknown project group address.")
+        if body.destinations:
+            devices.update(obj.get("device_address") for obj in project.get("communication_objects", {}).values()
+                           if set(obj.get("group_address_links", [])) & set(body.destinations))
+        return connections(project, sorted(addresses)), devices
+
+    def selected_connections(body: DiagnosticSelection):
+        return selected_scope(body)[0]
+
+    @app.get("/api/rooms")
+    async def rooms():
+        if not runtime.project_index:
+            raise HTTPException(status_code=503, detail="KNX project not loaded.")
+        return {"rooms": room_catalog(runtime.project_index.project),
+                "tree": room_tree(runtime.project_index.project)}
+
+    @app.post("/api/diagnostics")
+    async def diagnostics(body: DiagnosticSelection):
+        selected, devices = selected_scope(body)
+        snapshot = runtime.history.snapshot([item["address"] for item in selected], body.event_destinations) if runtime.history else {"latest": {}, "latest_by_source": {}, "events": []}
+        return {"connections": selected, "evidence": heating_evidence(runtime.project_index.project, devices, snapshot, body.topic), **snapshot}
+
+    @app.post("/api/diagnostics/read")
+    async def diagnostic_read(body: DiagnosticSelection):
+        selected = selected_connections(body)
+        addresses = [item["address"] for item in selected if item["readability"] == "readable"]
+        if len(addresses) > 500:
+            raise HTTPException(status_code=400, detail="Select a smaller branch for reads (maximum 500 readable addresses). Observation remains available for the full selection.")
+        if not runtime.mqtt_client:
+            raise HTTPException(status_code=503, detail="MQTT client not ready.")
+        try:
+            runtime.mqtt_client.request_group_reads(addresses)
+        except ConnectionError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        return {"status": "published", "destinations": addresses,
+                "skipped": len(selected) - len(addresses)}
 
     @app.get("/api/ga-index")
     async def ga_index():
@@ -254,6 +321,7 @@ def cli(
     configure_logging()
     base_settings = settings_from_env()
     settings = Settings(
+        history_path=base_settings.history_path,
         mqtt_broker=mqtt_broker or base_settings.mqtt_broker,
         mqtt_port=mqtt_port or base_settings.mqtt_port,
         mqtt_client_id=mqtt_client_id or base_settings.mqtt_client_id,
