@@ -170,7 +170,12 @@ class KNXDaemon:
                         value = transcoder.from_knx(payload.value) # type: ignore
                         value = value.member.name if isinstance(value, enum.EnumType) else value # type: ignore
                     except CouldNotParseTelegram as e:
-                        logger.error(f"Could not parse payload {payload.value} for group address {ga.address} (DPT {ga.dpt_main}.{str(ga.dpt_sub).zfill(4)}) - {ga.name}, {ga.description}: {e}") # type: ignore
+                        logger.error(
+                            f"Could not parse payload {payload.value} from {telegram.source_address} "
+                            f"({payload.CODE.name}) for group address {ga.address} "
+                            f"(DPT {ga.dpt_main}.{str(ga.dpt_sub).zfill(4)}) - "
+                            f"{ga.name}, {ga.description}: {e}"
+                        )
                 elif payload.CODE == APCIService.GROUP_READ:
                     value = None
                 else:
