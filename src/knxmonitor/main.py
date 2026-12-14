@@ -19,6 +19,7 @@ from .mqtt_client import MonitorMQTTClient
 from .project_index import ProjectIndex, NLResult
 
 logger = logging.getLogger(__name__)
+MAX_DEVICE_PARTICIPANTS_FOR_RELATED_EVIDENCE = 4
 
 
 @dataclass
@@ -205,15 +206,38 @@ def create_app(settings: Settings) -> FastAPI:
             raise HTTPException(status_code=400, detail="Unknown room.")
         addresses = set(body.destinations)
         devices = set()
+        room_addresses: dict[str, set[str]] = {}
         for room in body.rooms:
-            devices.update(catalog[room]["devices" if body.include_descendants else "direct_devices"])
-            addresses.update(catalog[room]["destinations" if body.include_descendants else "direct_destinations"])
+            scope = catalog[room]
+            devices.update(scope["devices" if body.include_descendants else "direct_devices"])
+            for address in scope["destinations" if body.include_descendants else "direct_destinations"]:
+                room_addresses.setdefault(address, set()).add(scope["name"])
+                addresses.add(address)
         if any(address not in project.get("group_addresses", {}) for address in addresses):
             raise HTTPException(status_code=400, detail="Unknown project group address.")
-        if body.destinations:
-            devices.update(obj.get("device_address") for obj in project.get("communication_objects", {}).values()
-                           if set(obj.get("group_address_links", [])) & set(body.destinations))
-        return connections(project, sorted(addresses)), devices
+        selected = connections(project, sorted(addresses))
+        room_devices = set(devices)
+        external_links: dict[str, set[str]] = {}
+        related_locations: dict[str, set[str]] = {}
+        linked_addresses: set[str] = set(body.destinations)
+        for connection in selected:
+            address = connection["address"]
+            participants = {item["device"] for item in connection["participants"] if item["device"]}
+            # Broad floor-wide addresses remain observable in connections, but do not
+            # promote every participant into a room-specific device card.
+            narrow_room_link = address in room_addresses and len(participants) <= MAX_DEVICE_PARTICIPANTS_FOR_RELATED_EVIDENCE
+            for participant in connection["participants"]:
+                device = participant["device"]
+                if not device:
+                    continue
+                if narrow_room_link and device not in room_devices:
+                    external_links.setdefault(device, set()).add(address)
+                    related_locations.setdefault(device, set()).update(room_addresses[address])
+                    linked_addresses.add(address)
+                if address in body.destinations:
+                    devices.add(device)
+        devices.update(external_links)
+        return selected, devices, external_links, related_locations, linked_addresses
 
     def selected_connections(body: DiagnosticSelection):
         return selected_scope(body)[0]
@@ -227,9 +251,12 @@ def create_app(settings: Settings) -> FastAPI:
 
     @app.post("/api/diagnostics")
     async def diagnostics(body: DiagnosticSelection):
-        selected, devices = selected_scope(body)
+        selected, devices, external_links, related_locations, linked_addresses = selected_scope(body)
         snapshot = runtime.history.snapshot([item["address"] for item in selected], body.event_destinations) if runtime.history else {"latest": {}, "latest_by_source": {}, "events": []}
-        return {"connections": selected, "evidence": heating_evidence(runtime.project_index.project, devices, snapshot, body.topic), **snapshot}
+        return {"connections": selected, "evidence": heating_evidence(
+            runtime.project_index.project, devices, snapshot, body.topic,
+            external_links=external_links, related_locations=related_locations,
+            linked_addresses=linked_addresses), **snapshot}
 
     @app.post("/api/diagnostics/read")
     async def diagnostic_read(body: DiagnosticSelection):

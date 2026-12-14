@@ -78,6 +78,57 @@ def test_diagnostic_api_restricts_reads_to_project_responders(project, tmp_path,
         assert client.get('/api/rooms').status_code == 503
 
 
+def test_room_evidence_includes_external_device_on_shared_address(project, tmp_path, monkeypatch):
+    monkeypatch.setattr("knxmonitor.main.MonitorMQTTClient.start", lambda self: None)
+    monkeypatch.setattr("knxmonitor.main.MonitorMQTTClient.stop", lambda self: None)
+    project["locations"]["Other floor"] = {"spaces": {
+        "Plant room": {"identifier": "plant", "devices": ["1.1.9"]},
+    }}
+    project["communication_objects"]["actuator"]["name"] = "Motor group target position"
+    project["communication_objects"]["actuator"]["text"] = "Sets the target position"
+    project["communication_objects"]["unrelated"] = {
+        "device_address": "1.1.9", "group_address_links": ["2/0/1"],
+        "text": "Unrelated temperature value", "flags": {"read": True, "communication": True},
+    }
+    project["group_addresses"]["2/0/1"] = {"name": "Other room temperature"}
+    app = create_app(Settings(history_path=str(tmp_path / "external.sqlite3")))
+    app.state.runtime.project_index = SimpleNamespace(project=project)
+    with TestClient(app) as client:
+        client.portal.call(app.state.runtime.history.record, {
+            "destination": "1/0/1", "deviceid": "1.1.9", "value": 25,
+            "unit": "%", "knx_message_type": "GROUP_RESPONSE",
+        })
+        response = client.post('/api/diagnostics', json={"rooms": ["room-1"], "include_descendants": False})
+        assert response.status_code == 200
+        evidence = response.json()["evidence"]
+        external = next(device for device in evidence["devices"] if device["device"] == "1.1.9")
+        assert external["external"] is True
+        assert external["locations"] == ["Other floor / Plant room"]
+        assert external["related_locations"] == ["Floor / Office"]
+        assert {address for signal in external["signals"] for address in signal["addresses"]} == {"1/0/1", "1/0/2"}
+        assert next(signal for signal in external["signals"] if "1/0/1" in signal["addresses"])["observations"][0]["message"]["value"] == 25
+
+
+def test_floor_wide_address_does_not_promote_all_devices_into_room(project, tmp_path, monkeypatch):
+    monkeypatch.setattr("knxmonitor.main.MonitorMQTTClient.start", lambda self: None)
+    monkeypatch.setattr("knxmonitor.main.MonitorMQTTClient.stop", lambda self: None)
+    for index in range(4):
+        device = f"1.1.{20 + index}"
+        project["devices"][device] = {"name": f"Other room {index}"}
+        project["communication_objects"][f"other-{index}"] = {
+            "device_address": device, "group_address_links": ["1/0/1"],
+            "text": "Floor-wide window control", "flags": {"communication": True},
+        }
+    app = create_app(Settings(history_path=str(tmp_path / "floor-wide.sqlite3")))
+    app.state.runtime.project_index = SimpleNamespace(project=project)
+    with TestClient(app) as client:
+        result = client.post('/api/diagnostics', json={"rooms": ["room-1"]}).json()
+        assert {device["device"] for device in result["evidence"]["devices"]} == {"1.1.9"}
+        external = next(device for device in result["evidence"]["devices"] if device["device"] == "1.1.9")
+        assert {address for signal in external["signals"] for address in signal["addresses"]} == {"1/0/2"}
+        assert len(next(item for item in result["connections"] if item["address"] == "1/0/1")["participants"]) == 6
+
+
 def test_mqtt_publish_failure_is_reported():
     from knxmonitor.mqtt_client import MonitorMQTTClient
     import paho.mqtt.client as mqtt
@@ -155,6 +206,7 @@ def test_topic_api_uses_source_specific_history_and_validates_topic(project, tmp
         assert response.status_code == 200
         evidence = response.json()['evidence']
         assert evidence['topic'] == 'climate'
-        assert len(evidence['devices']) == 1
+        assert {device['device'] for device in evidence['devices']} == {'1.1.1', '1.1.9'}
+        assert next(device for device in evidence['devices'] if device['device'] == '1.1.9')['external'] is True
         assert evidence['devices'][0]['signals'][0]['observations'][0]['message']['value'] == 900
         assert client.post('/api/diagnostics', json={'rooms':['Floor'], 'topic':'invalid'}).status_code == 422

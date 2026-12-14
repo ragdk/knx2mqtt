@@ -56,8 +56,16 @@ def classify_signal(obj: dict, topic: str = "heating", context: str = "") -> str
     return None
 
 
-def heating_evidence(project: dict, devices: set[str], snapshot: dict, topic: str = "heating") -> dict:
+def heating_evidence(
+    project: dict, devices: set[str], snapshot: dict, topic: str = "heating",
+    external_links: dict[str, set[str]] | None = None,
+    related_locations: dict[str, set[str]] | None = None,
+    linked_addresses: set[str] | None = None,
+) -> dict:
     """Return suggested roles and source-specific observations for selected devices."""
+    external_links = external_links or {}
+    related_locations = related_locations or {}
+    linked_addresses = linked_addresses or set()
     objects = project.get("communication_objects", {})
     locations: dict[str, list[str]] = {}
     for room in room_catalog(project):
@@ -77,12 +85,21 @@ def heating_evidence(project: dict, devices: set[str], snapshot: dict, topic: st
     signals = []
     for identifier, obj in objects.items():
         device = obj.get("device_address")
-        context = " ".join(project.get("group_addresses", {}).get(address, {}).get("name", "")
-                           for address in obj.get("group_address_links", []))
-        if device not in devices or not (role := classify_signal(obj, topic, context)):
+        if device not in devices:
             continue
         addresses = obj.get("group_address_links", [])
-        sending = next(iter(addresses), None)
+        if device in external_links:
+            addresses = [address for address in addresses if address in external_links[device]]
+            if not addresses:
+                continue
+        context = " ".join(project.get("group_addresses", {}).get(address, {}).get("name", "")
+                           for address in addresses)
+        role = classify_signal(obj, topic, context)
+        if role is None and any(address in linked_addresses for address in addresses):
+            role = "linked_signal"
+        if role is None:
+            continue
+        sending = next(iter(obj.get("group_address_links", [])), None)
         observations = [
             {"address": address, **observation}
             for address in addresses
@@ -103,7 +120,10 @@ def heating_evidence(project: dict, devices: set[str], snapshot: dict, topic: st
         signals.append({
             "object_id": identifier, "device": device, "device_name": device_metadata.get("name", ""),
             "model": device_metadata.get("hardware_name", ""), "locations": locations.get(device, []),
-            "role": role, "role_basis": "Suggested from exported object text",
+            "role": role, "role_basis": (
+                "Included from a selected group-address link; no functional role inferred"
+                if role == "linked_signal" else "Suggested from exported object and group-address text"
+            ),
             "name": obj.get("name", ""), "text": obj.get("text", ""),
             "function": obj.get("function_text", ""), "dpts": obj.get("dpts", []),
             "addresses": addresses, "sending_address": sending, "shared_addresses": shared,
@@ -112,6 +132,8 @@ def heating_evidence(project: dict, devices: set[str], snapshot: dict, topic: st
             "observation_note": (
                 "Multiple objects on this device share an address; telegrams identify the device, not the individual object."
                 if any(observable_objects.get((device, address), 0) > 1 for address in addresses)
+                else "This project link identifies a communication path, not the device's physical state or delivery of a command."
+                if role == "linked_signal"
                 else "This input-only object does not expose its stored state. Traffic on the linked address does not prove receipt."
                 if not (obj.get("flags", {}).get("read") or obj.get("flags", {}).get("transmit"))
                 else ""
@@ -129,6 +151,8 @@ def heating_evidence(project: dict, devices: set[str], snapshot: dict, topic: st
                 notes.append(f"Window input {signal['name']} has no linked object on another device. Its upstream source is unverified.")
         grouped.append({"device": device, "name": device_signals[0]["device_name"],
                         "model": device_signals[0]["model"], "locations": locations.get(device, []),
+                        "external": device in external_links,
+                        "related_locations": sorted(related_locations.get(device, set())),
                         "signals": device_signals, "notes": notes})
     return {"topic": topic, "devices": grouped,
             "notice": "Signal roles are suggested from project metadata. Open a signal to inspect the source and original object description."}

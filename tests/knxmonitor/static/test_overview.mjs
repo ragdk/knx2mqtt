@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { signalState, graphLinks } from '../../../src/knxmonitor/static/overview.mjs';
+import { signalState, graphLinks, deviceMatchesFocus } from '../../../src/knxmonitor/static/overview.mjs';
 
 test('missing and input-only values stay unknown; zero is a real reading', () => {
   assert.equal(signalState({flags: {read:true}, observations:[]}).label, 'Not observed');
@@ -18,4 +18,11 @@ test('graph only connects devices with an explicit shared address', () => {
   ]);
   assert.deepEqual([...links.get('2/0/1')], ['1.1.1','1.1.2']);
   assert.deepEqual([...links.get('2/0/3')], ['1.1.3']);
+});
+
+test('a linked device remains visible when focusing its related room', () => {
+  const device = {locations: ['Floor / Plant room'], related_locations: ['Floor / Office']};
+  assert.equal(deviceMatchesFocus(device, 'Floor / Office'), true);
+  assert.equal(deviceMatchesFocus(device, 'Floor / Plant room'), true);
+  assert.equal(deviceMatchesFocus(device, 'Floor / Other office'), false);
 });

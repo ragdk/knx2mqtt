@@ -230,7 +230,12 @@
       <button data-read type="button" disabled>Read selected room values</button>
       <p data-status role="status"></p>
       <p data-read-status role="status"></p>
-      <button data-read-heating type="button" disabled>Read heating signals</button>
+      <div class="observation-session" data-observation-session hidden>
+        <span data-session-state>Select a room to start observing.</span>
+        <button data-observation-toggle type="button" disabled>Start observation</button>
+        <button data-read-heating type="button" disabled>Read available heating signals</button>
+        <small>Observation starts with this investigation. Only selected ETS-readable signals are requested; read requests do not write room values.</small>
+      </div>
       <div data-heating-output></div>
       <details><summary>Advanced: project connections</summary><div data-output></div></details>
       </div>

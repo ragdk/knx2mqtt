@@ -15,16 +15,17 @@ import { Overview } from './overview.mjs';
   const readButton = panel.querySelector('[data-read]');
   const heatingOutput = panel.querySelector('[data-heating-output]');
   const heatingReadButton = panel.querySelector('[data-read-heating]');
+  const observationSession = panel.querySelector('[data-observation-session]');
+  const observationButton = panel.querySelector('[data-observation-toggle]');
+  const sessionState = panel.querySelector('[data-session-state]');
   let heatingAddresses = [];
   let topic = 'heating';
   const overview = new Overview(heatingOutput, addresses => sendReads({destinations: addresses}), () => {generation++; refresh();});
-  const topicLabels = {heating: 'Heating', lighting: 'Lighting', climate: 'Indoor climate'};
   for (const button of panel.querySelectorAll('[data-topic]')) {
     button.addEventListener('click', () => {
       topic = button.dataset.topic;
       for (const item of panel.querySelectorAll('[data-topic]')) item.setAttribute('aria-pressed', item === button ? 'true' : 'false');
-      heatingReadButton.textContent = `Read ${topicLabels[topic].toLowerCase()} signals`;
-      changed();
+      changed(true);
     });
   }
   let pending = new Map();
@@ -32,6 +33,16 @@ import { Overview } from './overview.mjs';
   let generation = 0;
   let loading = false;
   let reading = false;
+  function updateSessionUi() {
+    observationSession.hidden = topic !== 'heating';
+    const selected = locations.selected.size > 0 || extra.value.trim() !== '';
+    observationButton.disabled = !selected;
+    observationButton.textContent = overview.isObserving() ? 'End observation' : 'Start observation';
+    sessionState.textContent = !selected ? 'Select a room to start observing.' : overview.isObserving() ?
+      `Observing since ${new Date(overview.sessionStart).toLocaleTimeString()} · this investigation` :
+      overview.sessionEnd !== null ? `Observation ended at ${new Date(overview.sessionEnd).toLocaleTimeString()}` : 'Not observing';
+    heatingReadButton.disabled = topic !== 'heating' || !overview.isObserving() || !heatingAddresses.length || reading;
+  }
   const selection = () => ({topic, event_destinations: overview.eventAddresses(), rooms: [...locations.selected], include_descendants: false,
     destinations: extra.value.split(',').map(value => value.trim()).filter(Boolean)});
   function element(tag, text, parent) {
@@ -67,9 +78,9 @@ import { Overview } from './overview.mjs';
       }
       overview.update(data);
       heatingAddresses = [...new Set(data.evidence.devices.flatMap(device => device.signals)
-        .filter(signal => signal.flags.read && signal.flags.communication && signal.sending_address)
+        .filter(signal => signal.flags.read && signal.flags.communication && signal.addresses.includes(signal.sending_address))
         .map(signal => signal.sending_address))];
-      heatingReadButton.disabled = !heatingAddresses.length || reading;
+      updateSessionUi();
       if (pending.size) {
         const responded = [...pending.keys()].filter(address => responseSources.get(address)?.size).length;
         panel.querySelector('[data-read-status]').textContent = `${responded}/${pending.size} addresses have a response observed since the request. Shared addresses may have several responders; this does not confirm every device responded.`;
@@ -105,7 +116,16 @@ import { Overview } from './overview.mjs';
     } catch (error) { status.textContent = error.message; readButton.disabled = true; heatingReadButton.disabled = true; }
     finally { loading = false; if (currentGeneration !== generation) refresh(); }
   }
-  function changed() { overview.reset(); panel.querySelector('[data-read-status]').textContent = ''; generation++; pending.clear(); responseSources.clear(); heatingAddresses = []; heatingReadButton.disabled = true; readButton.disabled = true; status.textContent = ''; refresh(); }
+  function changed(preserveSession = false) {
+    if (!preserveSession) {
+      overview.reset();
+      if (topic === 'heating' && (locations.selected.size || extra.value.trim())) overview.beginObservation();
+    }
+    panel.querySelector('[data-read-status]').textContent = '';
+    generation++; pending.clear(); responseSources.clear(); heatingAddresses = [];
+    heatingReadButton.disabled = true; readButton.disabled = true; status.textContent = '';
+    updateSessionUi(); refresh();
+  }
   function updateTree() {
     for (const [id, controls] of treeControls) {
       const state = locations.state(id);
@@ -162,6 +182,7 @@ import { Overview } from './overview.mjs';
   panel.querySelector('[data-refresh]').addEventListener('click', refresh);
   async function sendReads(body) {
     if (reading) return;
+    if (topic === 'heating' && !overview.isObserving()) {overview.beginObservation(); updateSessionUi();}
     reading = true;
     readButton.disabled = true;
     heatingReadButton.disabled = true;
@@ -176,14 +197,20 @@ import { Overview } from './overview.mjs';
       status.textContent = `Read request published for ${result.destinations.length} addresses; ${result.skipped} skipped. Publication does not confirm KNX delivery.`;
       await refresh();
     } catch (error) { status.textContent = error.message; overview.noteRead(body.destinations || [], since, error.message); }
-    finally { reading = false; await refresh(); }
+    finally { reading = false; await refresh(); updateSessionUi(); }
   }
   readButton.addEventListener('click', () => sendReads(selection()));
   heatingReadButton.addEventListener('click', () => sendReads({destinations: heatingAddresses}));
+  observationButton.addEventListener('click', () => {
+    if (overview.isObserving()) overview.endObservation();
+    else {overview.beginObservation(); refresh();}
+    updateSessionUi();
+  });
   request('/api/rooms').then(data => {
     locations = new LocationSelection(data.tree || []);
     renderTree(locations.roots, tree);
     updateTree();
+    updateSessionUi();
     if (!locations.roots.length) status.textContent = 'No location assignments found in the project. Enter known group addresses below.';
   }).catch(error => { status.textContent = error.message; });
   setInterval(() => { if (!document.hidden) refresh(); }, 3000);
